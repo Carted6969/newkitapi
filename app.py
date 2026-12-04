@@ -13,6 +13,7 @@ MAX_BYTES = 15 * 1024 * 1024
 UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 PRESETS = {"default": ("1477747", "Default Voice"), "juniper": ("2071799", "Juniper - Polished Pop")}
 HOSTS = (".r2.cloudflarestorage.com", ".amazonaws.com", ".cloudfront.net", ".storage.googleapis.com", ".kits.ai", ".arpeggi.io")
+PENDING = ("running", "queued", "pending", "processing", "starting")
 
 
 def body():
@@ -97,7 +98,6 @@ def ready_payload(job, voice_name=""):
     base = request.url_root.rstrip("/")
     if base.startswith("http://") and not base.startswith("http://127.0.0.1"):
         base = "https://" + base[7:]
-    short_url = f"{base}/api/kits-proxy?id={job.get('id')}"
     vm = ((job.get("voiceModel") or {}).get("title")) or voice_name or "Kits.ai Voice"
     return {
         "ok": True,
@@ -107,9 +107,8 @@ def ready_payload(job, voice_name=""):
         "voice_name": vm,
         "filename": safe_mp3(job),
         "duration_sec": round((job.get("audioDurationMs") or 0) / 1000, 1),
-        "download_url": short_url,
+        "download_url": f"{base}/api/kits-proxy?id={job.get('id')}",
     }, 200
-
 
 def poll_job(jid, hdr, deadline):
     last = None
@@ -125,7 +124,7 @@ def poll_job(jid, hdr, deadline):
         st = str(j.get("jobStatus") or j.get("status") or "").lower()
         if st == "success":
             return j, "success"
-        if st not in ("running", "queued", "pending", "processing", "starting"):
+        if st not in PENDING:
             return j, st
     return last, "running"
 
@@ -146,6 +145,7 @@ def resolve_voice(raw, hdr):
         if pick and pick.get("id"):
             return (str(pick["id"]), pick.get("title") or f"Voice #{pick['id']}")
     return (None, None)
+
 
 @app.route("/", methods=["GET"])
 def home():
@@ -238,7 +238,6 @@ def kits_convert():
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
 
-
 @app.route("/api/kits-dl", methods=["POST"])
 def kits_dl():
     t0 = time.time()
@@ -296,14 +295,34 @@ def kits_proxy():
             tok = get_token()
             if not tok:
                 return jsonify({"ok": False, "error": "KITS_TOKEN is not set in Vercel."}), 500
-            r = requests.get(f"{JOBS_URL}/{jid}", headers=kits_hdr(tok), timeout=(4, 10))
+            hdr = kits_hdr(tok)
+            r = requests.get(f"{JOBS_URL}/{jid}", headers=hdr, timeout=(4, 10))
             if not r.ok:
                 return jsonify({"ok": False, "error": f"Job lookup failed ({r.status_code})."}), r.status_code
             job = r.json()
+            st = str(job.get("jobStatus") or job.get("status") or "").lower()
+            if st in PENDING:
+                polled, st = poll_job(jid, hdr, time.time() + 4.5)
+                if polled:
+                    job = polled
+            if st in PENDING:
+                html = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<meta http-equiv='refresh' content='3'><title>Converting...</title>"
+                    "<style>body{margin:0;height:100vh;display:grid;place-items:center;"
+                    "background:#0d0d0d;color:#eee;font-family:system-ui,sans-serif;text-align:center}"
+                    "p{color:#888;font-size:14px}</style></head>"
+                    "<body><div><h3>Converting audio on Kits.ai...</h3>"
+                    "<p>Your MP3 will download automatically in a few seconds.</p></div></body></html>"
+                )
+                return Response(html, status=200, mimetype="text/html", headers={"Cache-Control": "no-store"})
+            if st != "success":
+                return jsonify({"ok": False, "error": f"Conversion failed ({st})."}), 502
             target = job_audio(job) or ""
             fname = safe_mp3(job)
             if not target:
-                return jsonify({"ok": False, "error": "Audio URL not ready yet."}), 404
+                return jsonify({"ok": False, "error": "Audio URL missing from finished job."}), 502
         parsed = urlparse(target)
         if parsed.scheme != "https" or not parsed.netloc.endswith(HOSTS):
             return jsonify({"ok": False, "error": f"Invalid audio host: {parsed.netloc}"}), 400
