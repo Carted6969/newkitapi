@@ -78,7 +78,7 @@ def job_audio(job):
     for k, v in job.items():
         kl = k.lower()
         if k not in ("inputFile", "backingAudioFile", "voiceModel", "metadata") and "pitch" not in kl:
-            if any(w in kl for w in ("output", "lossy", "recombined")):
+            if any(w in kl for w in ("output", "lossy", "recombined", "converted")):
                 u = find_url(v)
                 if u:
                     return u
@@ -98,27 +98,52 @@ def ready_payload(job, voice_name=""):
     base = request.url_root.rstrip("/")
     if base.startswith("http://") and not base.startswith("http://127.0.0.1"):
         base = "https://" + base[7:]
+    pid = job.get("projectId") or ""
+    q = f"id={job.get('id')}" + (f"&pid={pid}" if pid else "")
     vm = ((job.get("voiceModel") or {}).get("title")) or voice_name or "Kits.ai Voice"
     return {
         "ok": True,
         "done": True,
         "job_id": job.get("id"),
-        "project_id": job.get("projectId"),
+        "project_id": pid,
         "voice_name": vm,
         "filename": safe_mp3(job),
         "duration_sec": round((job.get("audioDurationMs") or 0) / 1000, 1),
-        "download_url": f"{base}/api/kits-proxy?id={job.get('id')}",
+        "download_url": f"{base}/api/kits-proxy?{q}",
     }, 200
 
-def poll_job(jid, hdr, deadline):
+
+def fetch_job(jid, hdr, pid=""):
+    last_err = None
+    queries = []
+    if pid:
+        queries.append({"projectId": str(pid), "orderBy": "createdAt", "order": "desc", "preloadVoiceModel": "true", "perPage": "20", "page": "1"})
+    queries.append({"orderBy": "createdAt", "order": "desc", "preloadVoiceModel": "true", "perPage": "25", "page": "1"})
+    for params in queries:
+        r = requests.get(JOBS_URL, params=params, headers=hdr, timeout=(4, 8))
+        if r.status_code == 401:
+            return None, (401, "KITS_TOKEN expired (401).")
+        if not r.ok:
+            last_err = (r.status_code, r.text[:180])
+            continue
+        items = r.json().get("data") or []
+        if jid:
+            for item in items:
+                if str(item.get("id")) == str(jid):
+                    return item, None
+        elif items:
+            done = [j for j in items if str(j.get("jobStatus") or j.get("status") or "").lower() == "success"]
+            return (done[0] if done else items[0]), None
+    return None, (last_err or (404, "Job not found in Kits.ai list."))
+
+def poll_job(jid, hdr, deadline, pid=""):
     last = None
     while time.time() < deadline:
         time.sleep(1.2)
-        r = requests.get(f"{JOBS_URL}/{jid}", headers=hdr, timeout=(4, 6))
-        if not r.ok:
-            continue
-        j = r.json()
-        if not isinstance(j, dict) or not j.get("id"):
+        j, err = fetch_job(jid, hdr, pid)
+        if err and err[0] == 401:
+            return None, "auth_error"
+        if not j:
             continue
         last = j
         st = str(j.get("jobStatus") or j.get("status") or "").lower()
@@ -228,13 +253,15 @@ def kits_convert():
         jid = jr.json().get("id")
         if not jid:
             return jsonify({"ok": False, "error": "No job ID returned."}), 502
-        done, st = poll_job(jid, hdr, t0 + 8.5)
+        done, st = poll_job(jid, hdr, t0 + 8.5, pid)
+        if st == "auth_error":
+            return jsonify({"ok": False, "error": "KITS_TOKEN expired (401)."}), 401
         if st == "success" and done:
             res, code = ready_payload(done, vname)
             return jsonify(res), code
         if st != "running":
             return jsonify({"ok": False, "error": f"Conversion failed ({st})."}), 502
-        return jsonify({"ok": True, "done": False, "job_id": jid, "voice_name": vname})
+        return jsonify({"ok": True, "done": False, "job_id": jid, "project_id": pid, "voice_name": vname})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
 
@@ -242,7 +269,8 @@ def kits_convert():
 def kits_dl():
     t0 = time.time()
     d = body()
-    tid = num_id(d.get("target") or d.get("project"))
+    tid = num_id(d.get("target"))
+    pid = num_id(d.get("project"))
     wait = str(d.get("wait") or "").lower() == "true"
     tok = get_token(d)
     if not tok:
@@ -250,32 +278,21 @@ def kits_dl():
     hdr = kits_hdr(tok)
     try:
         if wait and tid:
-            done, st = poll_job(tid, hdr, t0 + 8.5)
+            done, st = poll_job(tid, hdr, t0 + 8.5, pid)
+            if st == "auth_error":
+                return jsonify({"ok": False, "error": "KITS_TOKEN expired (401)."}), 401
             if st == "success" and done:
                 res, code = ready_payload(done)
                 return jsonify(res), code
             if st != "running":
                 return jsonify({"ok": False, "error": f"Conversion failed ({st})."}), 502
-            return jsonify({"ok": True, "done": False, "job_id": tid})
-        job = None
-        if tid:
-            r = requests.get(f"{JOBS_URL}/{tid}", headers=hdr, timeout=(4, 10))
-            if r.status_code == 401:
-                return jsonify({"ok": False, "error": "KITS_TOKEN expired (401)."}), 401
-            if r.ok and isinstance(r.json(), dict) and r.json().get("id"):
-                job = r.json()
+            return jsonify({"ok": True, "done": False, "job_id": tid, "project_id": pid})
+        job, err = fetch_job(tid, hdr, pid)
+        if not job and tid and not pid:
+            job, err = fetch_job("", hdr, tid)
         if not job:
-            p = {"orderBy": "createdAt", "order": "desc", "preloadVoiceModel": "true", "perPage": "10", "page": "1"}
-            p["projectId" if tid else "type"] = tid if tid else "project"
-            r = requests.get(JOBS_URL, params=p, headers=hdr, timeout=(4, 10))
-            if r.status_code == 401:
-                return jsonify({"ok": False, "error": "KITS_TOKEN expired (401)."}), 401
-            r.raise_for_status()
-            jobs = r.json().get("data") or []
-            if not jobs:
-                return jsonify({"ok": False, "error": "No conversion jobs found."}), 404
-            done_jobs = [j for j in jobs if str(j.get("jobStatus") or j.get("status") or "").lower() == "success"]
-            job = done_jobs[0] if done_jobs else jobs[0]
+            code = err[0] if err and err[0] in (401, 404) else 502
+            return jsonify({"ok": False, "error": f"Job lookup failed ({err[0]}): {err[1]}" if err else "No jobs found."}), code
         st = str(job.get("jobStatus") or job.get("status") or "").lower()
         if st != "success":
             return jsonify({"ok": False, "error": f"Conversion status: {st}"}), 502
@@ -288,6 +305,7 @@ def kits_dl():
 @app.route("/api/kits-proxy", methods=["GET"])
 def kits_proxy():
     jid = re.sub(r"\D", "", str(request.args.get("id") or ""))
+    pid = re.sub(r"\D", "", str(request.args.get("pid") or ""))
     target = (request.args.get("url") or "").strip()
     fname = re.sub(r"[^a-zA-Z0-9._-]", "_", request.args.get("name") or "kits_voice.mp3")
     try:
@@ -296,13 +314,13 @@ def kits_proxy():
             if not tok:
                 return jsonify({"ok": False, "error": "KITS_TOKEN is not set in Vercel."}), 500
             hdr = kits_hdr(tok)
-            r = requests.get(f"{JOBS_URL}/{jid}", headers=hdr, timeout=(4, 10))
-            if not r.ok:
-                return jsonify({"ok": False, "error": f"Job lookup failed ({r.status_code})."}), r.status_code
-            job = r.json()
+            job, err = fetch_job(jid, hdr, pid)
+            if not job:
+                code = err[0] if err and err[0] in (401, 404) else 502
+                return jsonify({"ok": False, "error": f"Job lookup failed ({err[0]}): {err[1]}" if err else "Job not found."}), code
             st = str(job.get("jobStatus") or job.get("status") or "").lower()
             if st in PENDING:
-                polled, st = poll_job(jid, hdr, time.time() + 4.5)
+                polled, st = poll_job(jid, hdr, time.time() + 4.5, pid)
                 if polled:
                     job = polled
             if st in PENDING:
@@ -322,7 +340,8 @@ def kits_proxy():
             target = job_audio(job) or ""
             fname = safe_mp3(job)
             if not target:
-                return jsonify({"ok": False, "error": "Audio URL missing from finished job."}), 502
+                dbg = {k: str(v)[:60] for k, v in job.items() if any(w in k.lower() for w in ("file", "url", "out", "lossy"))}
+                return jsonify({"ok": False, "error": f"Audio URL missing. Keys: {json.dumps(dbg)[:220]}"}), 502
         parsed = urlparse(target)
         if parsed.scheme != "https" or not parsed.netloc.endswith(HOSTS):
             return jsonify({"ok": False, "error": f"Invalid audio host: {parsed.netloc}"}), 400
