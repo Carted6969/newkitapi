@@ -173,3 +173,112 @@ def resolve_voice(raw_voice, headers):
         return VOICE_PRESETS[q.lower()]
     if q.isdigit():
         return
+def resolve_voice(raw_voice, headers):
+    q = str(raw_voice or "").strip()
+    if not q:
+        return VOICE_PRESETS["default"]
+    if q.lower() in VOICE_PRESETS:
+        return VOICE_PRESETS[q.lower()]
+    if q.isdigit():
+        return (q, f"Voice #{q}")
+
+    r = requests.get(
+        KITS_VOICES_URL,
+        params={"search": q, "perPage": "10", "page": "1"},
+        headers=headers,
+        timeout=(4, 8),
+    )
+    if r.ok:
+        models = r.json().get("data") or []
+        free = [m for m in models if m.get("isFreeModel") or str(m.get("tier") or "").lower() == "free"]
+        pick = (free or models)[0] if (free or models) else None
+        if pick and pick.get("id"):
+            return (str(pick["id"]), pick.get("title") or f"Voice #{pick['id']}")
+    return (None, None)
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return jsonify({
+        "ok": True,
+        "service": "newkitapi",
+        "kits_token_configured": bool(os.environ.get("KITS_TOKEN")),
+        "endpoints": ["/api/kits-convert", "/api/kits-dl", "/api/kits-proxy"],
+    })
+
+
+@app.route("/api/kits-convert", methods=["POST"])
+def kits_convert():
+    started = time.time()
+    data = parse_body()
+    audio_url = str(data.get("audio_url") or "").strip()
+    raw_voice = str(data.get("voice") or "").strip()
+    token = get_kits_token(data)
+
+    if not token:
+        return jsonify({"ok": False, "error": "KITS_TOKEN is not set in Vercel Environment Variables."}), 500
+
+    parsed = urlparse(audio_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return jsonify({"ok": False, "error": "Attach an audio file to convert."}), 400
+
+    headers = kits_headers(token)
+    try:
+        voice_id, voice_name = resolve_voice(raw_voice, headers)
+        if not voice_id:
+            return jsonify({"ok": False, "error": f"No free voice matched '{raw_voice}'. Try 'juniper' or leave blank."}), 404
+
+        with requests.get(audio_url, stream=True, headers={"User-Agent": BROWSER_UA}, timeout=(4, 8)) as dl:
+            if not dl.ok:
+                return jsonify({"ok": False, "error": f"Failed to download attachment ({dl.status_code})."}), 400
+            buf = bytearray()
+            for chunk in dl.iter_content(chunk_size=131072):
+                if chunk:
+                    buf.extend(chunk)
+                    if len(buf) > MAX_UPLOAD_BYTES:
+                        return jsonify({"ok": False, "error": "Audio file is over 15 MB. Upload a shorter clip."}), 413
+            audio_bytes = bytes(buf)
+            content_type = (dl.headers.get("Content-Type") or "").split(";")[0].strip()
+
+        if not audio_bytes:
+            return jsonify({"ok": False, "error": "Attached audio file was empty."}), 400
+
+        raw_name = unquote(os.path.basename(parsed.path)) or "audio.mp3"
+        filename = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name)
+        if "." not in filename:
+            filename += ".mp3"
+        if not content_type or content_type == "application/octet-stream":
+            content_type = mimetypes.guess_type(filename)[0] or "audio/mpeg"
+        proj_name = re.sub(r"\.[^.]+$", "", filename) or "Recording"
+
+        proj_fields = {
+            "name": proj_name,
+            "metadata[inputType]": "recording",
+            "metadata[settings][compressor]": "false",
+            "metadata[settings][reverb]": "false",
+            "metadata[settings][pitchCorrection]": "false",
+            "metadata[settings][pitchCorrectionStrength]": "0.5",
+            "metadata[settings][pitchCorrectionSmoothness]": "15",
+            "metadata[settings][autoEQ]": "false",
+            "metadata[settings][autoEQStrength]": "0.5",
+            "metadata[settings][delay]": "false",
+            "metadata[settings][widen]": "false",
+            "metadata[settings][widenDepth]": "4",
+            "metadata[settings][widenRate]": "0.8",
+            "metadata[settings][dereverb]": "false",
+            "metadata[settings][deharmony]": "false",
+            "metadata[settings][accentStrength]": "20",
+            "metadata[settings][volumeBlend]": "15",
+            "metadata[settings][vibrato]": "false",
+            "metadata[settings][vibratoSpeed]": "4.375",
+            "metadata[settings][vibratoDepth]": "38",
+            "metadata[splitInstrumental]": "false",
+            "metadata[isAcapella]": "true",
+            "originalInputFileName": filename,
+        }
+        p_resp = requests.post(
+            KITS_PROJECTS_URL,
+            headers=headers,
+            data=proj_fields,
+            files={"soundFile": (filename, audio_bytes, content_type)},
+            timeout=(5
